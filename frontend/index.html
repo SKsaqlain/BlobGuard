@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BlobGuard</title>
+<style>
+  body { font: 15px system-ui, sans-serif; max-width: 56rem; margin: 2rem auto; padding: 0 1rem; }
+  progress { width: 100%; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { text-align: left; padding: .3rem; border-bottom: 1px solid #ddd; }
+  #log { background: #f4f4f4; color: #222; padding: .5rem; height: 9rem; overflow: auto; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>BlobGuard</h1>
+<p><input type="file" id="file"></p>
+<p>
+  <button id="direct">Upload directly to storage</button>
+  <button id="proxy">Upload through the API</button>
+</p>
+<progress id="bar" value="0" max="1"></progress>
+<div id="log"></div>
+<h2>Database state</h2>
+<table><thead><tr><th>File</th><th>Bytes</th><th>Status</th><th>Set by</th><th>Error</th></tr></thead><tbody id="rows"></tbody></table>
+<script>
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const log = msg => { $("log").textContent += msg + "\n"; $("log").scrollTop = $("log").scrollHeight; };
+
+async function api(path, options) {
+  const res = await fetch(path, options);
+  if (!res.ok) throw Object.assign(new Error(`${res.status} ${await res.text()}`), {status: res.status});
+  return res.json();
+}
+
+function put(url, blob, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let stall;
+    const watch = () => { clearTimeout(stall); stall = setTimeout(() => xhr.abort(), 30000); };
+    xhr.upload.onprogress = e => { watch(); onProgress(e.loaded); };
+    xhr.onload = () => xhr.status < 300 ? resolve() : reject(new Error("HTTP " + xhr.status));
+    xhr.onerror = () => reject(new Error("network error"));
+    xhr.onabort = () => reject(new Error("stalled"));
+    xhr.onloadend = () => clearTimeout(stall);
+    xhr.open("PUT", url);
+    watch();
+    xhr.send(blob);
+  });
+}
+
+// Reuse an unfinished upload of the same file, otherwise start one.
+async function openUpload(file) {
+  const memo = `upload:${file.name}:${file.size}:${file.lastModified}`;
+  const id = localStorage.getItem(memo);
+  if (id) {
+    try {
+      const upload = await api(`/api/uploads/${id}`);
+      const parts = await api(`/api/uploads/${id}/parts`);
+      log(`Resuming: storage already has ${parts.length} part(s)`);
+      return {upload, parts, memo};
+    } catch (e) {
+      if (e.status !== 404 && e.status !== 409) throw e;
+    }
+  }
+  const upload = await api("/api/uploads", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({filename: file.name, size: file.size}),
+  });
+  localStorage.setItem(memo, upload.id);
+  return {upload, parts: [], memo};
+}
+
+async function directUpload(file) {
+  const {upload, parts, memo} = await openUpload(file);
+  const size = upload.part_size, count = Math.ceil(file.size / size);
+  const slice = n => file.slice((n - 1) * size, n * size);
+  const done = new Map(parts.filter(p => p.size === slice(p.number).size).map(p => [p.number, p.size]));
+  const queue = [...Array(count)].map((_, i) => i + 1).filter(n => !done.has(n));
+  const paint = () => $("bar").value = [...done.values()].reduce((a, b) => a + b, 0) / file.size;
+  paint();
+
+  async function sendPart(n) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        // A fresh URL on every attempt, so an expired one fixes itself.
+        const {url} = await api(`/api/uploads/${upload.id}/parts/${n}/url`, {method: "POST"});
+        await put(url, slice(n), sent => { done.set(n, sent); paint(); });
+        done.set(n, slice(n).size);
+        return paint();
+      } catch (e) {
+        done.delete(n); paint();
+        if (attempt === 6) throw new Error(`part ${n}: ${e.message}`);
+        log(`part ${n} failed (${e.message}), retry ${attempt}`);
+        await sleep(500 * 2 ** attempt * (0.5 + Math.random()));
+      }
+    }
+  }
+  const worker = async () => { while (queue.length) await sendPart(queue.shift()); };
+  await Promise.all([worker(), worker(), worker()]);
+  await api(`/api/uploads/${upload.id}/complete`, {method: "POST"});
+  localStorage.removeItem(memo);
+  log("Stored. Waiting for the storage event to mark it AVAILABLE");
+}
+
+async function run(task) {
+  const file = $("file").files[0];
+  if (!file) return log("Choose a file first");
+  $("direct").disabled = $("proxy").disabled = true;
+  $("bar").value = 0;
+  try { await task(file); }
+  catch (e) { log(`Failed: ${e.message}. Press upload again to resume.`); }
+  finally { $("direct").disabled = $("proxy").disabled = false; }
+}
+
+$("direct").onclick = () => run(directUpload);
+$("proxy").onclick = () => run(async file => {
+  await api(`/api/proxy-upload?filename=${encodeURIComponent(file.name)}`, {method: "POST", body: file});
+  $("bar").value = 1;
+  log("Uploaded through the API");
+});
+
+async function refresh() {
+  try {
+    const rows = await api("/api/uploads");
+    $("rows").replaceChildren(...rows.map(r => {
+      const tr = document.createElement("tr");
+      for (const v of [r.filename, r.declared_size, r.status, r.resolved_by, r.error]) {
+        tr.insertCell().textContent = v ?? "";
+      }
+      return tr;
+    }));
+  } catch (e) { /* the API may be stopped on purpose */ }
+  setTimeout(refresh, 2000);
+}
+refresh();
+</script>
+</body>
+</html>
